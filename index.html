@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Daily logger</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="theme-color" content="#17202b">
+<style>
+  :root{ color-scheme:light dark;
+    --bg:light-dark(#f3f5f8,#17202b); --card:light-dark(#fff,#212d3b); --ink:light-dark(#1b2530,#eef2f6);
+    --soft:light-dark(#566473,#a9b7c6); --line:light-dark(#cbd3dc,#3b4a5c); --on:light-dark(#1f5fa8,#8cc4ff); --on-ink:light-dark(#fff,#10202f); }
+  *{ box-sizing:border-box } 
+  body{ margin:0; background:var(--bg); color:var(--ink); font:16px/1.45 system-ui,sans-serif; }
+  main{ max-width:460px; margin:0 auto; padding:20px 16px 96px; }
+  h1{ font-size:26px; margin:0; } h2{ font-size:17px; margin:0 0 10px; } p{ margin:8px 0; }
+  .soft{ color:var(--soft); font-size:14px; }
+  .card{ background:var(--card); border-radius:16px; padding:14px; margin-top:14px; }
+  button{ font:inherit; color:inherit; cursor:pointer; }
+  button:focus-visible{ outline:3px solid var(--on); outline-offset:2px; }
+  .faces{ display:grid; grid-template-columns:repeat(5,1fr); gap:4px; }
+  .face{ background:none; border:0; border-radius:14px; padding:6px 0; }
+  .face svg{ width:100%; max-width:58px; display:block; margin:auto; }
+  .faces.chosen .face:not([aria-pressed=true]){ opacity:.35; }
+  .face[aria-pressed=true]{ background:color-mix(in srgb,var(--on) 25%,transparent); }
+  .answer{ min-height:21px; text-align:center; margin:6px 0 0; }
+  .grid{ display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .chip{ min-height:46px; padding:8px 10px; border-radius:12px; border:1.5px solid var(--line); background:none; }
+  .chip.wide{ grid-column:1/-1; }
+  .chip[aria-pressed=true],.chip.lit{ background:var(--on); border-color:var(--on); color:var(--on-ink); font-weight:600; }
+  .more{ grid-column:1/-1; display:grid; grid-template-columns:1fr 1fr; gap:8px; padding:8px; border-radius:14px; background:var(--bg); }
+  nav{ position:fixed; inset:auto 0 0; background:var(--card); border-top:1px solid var(--line); display:flex; justify-content:center; padding-bottom:env(safe-area-inset-bottom); }
+  nav button{ flex:1; max-width:153px; min-height:58px; border:0; background:none; color:var(--soft); }
+  nav button[aria-current=page]{ color:var(--on); font-weight:700; box-shadow:inset 0 3px var(--on); }
+  .day{ display:grid; grid-template-columns:64px 1fr 1fr; gap:8px; align-items:center; padding:9px 0; border-top:1px solid var(--line); }
+  .day svg{ width:26px; height:26px; vertical-align:middle; margin-right:3px; } .day .tags{ grid-column:2/-1; }
+  .do{ width:100%; min-height:48px; border-radius:12px; border:0; background:var(--on); color:var(--on-ink); font-weight:600; margin-top:8px; }
+  .do.quiet{ background:none; border:1.5px solid var(--line); color:var(--ink); }
+</style>
+</head>
+<body>
+<main id="main"></main>
+<nav id="nav"></nav>
+<input type="file" id="restoreFile" accept=".csv,text/csv" hidden>
+
+<script>
+'use strict';
+const APP_VERSION = 'v261228.001';   // keep in step with CACHE_VERSION in sw.js
+
+/* ======================================================================
+   1. SETTINGS - the part to edit
+   ----------------------------------------------------------------------
+   id     goes into the data. Never change it, and never reuse an old one.
+   label  is what you see. Change it freely, as long as the MEANING stays.
+   To add a button:    add a line. It counts from the day you add it.
+   To retire a button: add  retired:true  (don't delete the line, or its
+                       old answers will be left out of the export).
+   ====================================================================== */
+const MORNING_FROM = 4;    // before 4am still counts as last night
+const MORNING_TO   = 13;   // a morning not logged by 1pm stays blank
+const NIGHT_FROM   = 17;   // the night questions open at 5pm
+
+const SCALE = ['Completely bad', 'Bad', 'OK', 'Good', 'Completely good'];   // scores 1 to 5
+const FACES = [
+  { id:'physical', label:'Physically' },
+  { id:'mental',   label:'Mentally' },
+];
+// "none" clears the others in its group. "folder" keeps rarer buttons out of sight.
+// "not" names a button that can't be true at the same time.
+const GROUPS = [
+  { id:'feel', title:'Feelings', buttons:[
+    { id:'tired',    label:'Tired' },    { id:'energetic', label:'Energetic' },
+    { id:'woolly',   label:'Woolly' },   { id:'clear',     label:'Clear-headed' },
+    { id:'confused', label:'Confused' }, { id:'decisive',  label:'Decisive' },
+    { id:'anxious',  label:'Anxious' },  { id:'calm',      label:'Calm' },
+    { id:'none',     label:'None of these', none:true },
+  ]},
+  { id:'event', title:'Events', buttons:[
+    { id:'work_stress', label:'Work stress' }, { id:'travel',  label:'Travel' },
+    { id:'late_night',  label:'Late night' },  { id:'alcohol', label:'Alcohol' },
+    { id:'social',      label:'Social' },      { id:'gym',     label:'Gym' },
+    { id:'unwell',      label:'Generally unwell',     folder:'Unwell / Covid test' },
+    { id:'headache',    label:'Headache',             folder:'Unwell / Covid test' },
+    { id:'migraine',    label:'Migraine',             folder:'Unwell / Covid test' },
+    { id:'cold',        label:'Cough, cold or flu',   folder:'Unwell / Covid test' },
+    { id:'sore_throat', label:'Sore throat',          folder:'Unwell / Covid test' },
+    { id:'covid_pos',   label:'Covid +',              folder:'Unwell / Covid test', not:'covid_neg' },
+    { id:'covid_neg',   label:'Covid \u2212',         folder:'Unwell / Covid test', not:'covid_pos' },
+    { id:'nothing',     label:'Nothing notable', none:true },
+  ]},
+];
+
+/* ======================================================================
+   2. TIME - which day and which set of questions are we on?
+   Add ?now=2026-12-28T21:00 to the address to try another time.
+   A trial uses its own storage, so it can't touch your real data.
+   ====================================================================== */
+const trial = new URLSearchParams(location.search).get('now');
+const now = () => trial ? new Date(trial) : new Date();
+const two = n => String(n).padStart(2, '0');
+const dayText = d => `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+const fromDayText = s => new Date(s + 'T12:00');
+const niceDay = (s, opts) => fromDayText(s).toLocaleDateString('en-GB', opts || { weekday:'long', day:'numeric', month:'long' });
+
+function currentSlot(){
+  const t = now(), hour = t.getHours(), day = new Date(t);
+  if (hour < MORNING_FROM) day.setDate(day.getDate() - 1);
+  const part = hour < MORNING_FROM || hour >= NIGHT_FROM ? 'night' : hour < MORNING_TO ? 'morning' : null;
+  return { date: dayText(day), part };
+}
+function utcOffset(t){                      // e.g. "+09:00" in Japan
+  const m = -t.getTimezoneOffset(), a = Math.abs(m);
+  return (m < 0 ? '-' : '+') + two(Math.floor(a / 60)) + ':' + two(a % 60);
+}
+
+/* ======================================================================
+   3. STORAGE - everything stays in this browser, on this device
+   One entry per day and part:
+   { date, part, saved, offset, faces:{physical:3}, picked:{feel:['tired']}, offered:{feel:[...]} }
+   "offered" remembers which buttons existed, so a button added later is
+   blank (not asked) in older rows rather than 0 (no).
+   ====================================================================== */
+const KEY = (trial ? 'dailylogger.trial.' : 'dailylogger.');
+const read = (name, fallback) => { try { return JSON.parse(localStorage.getItem(KEY + name)) ?? fallback; } catch { return fallback; } };
+function write(name, value){
+  try { localStorage.setItem(KEY + name, JSON.stringify(value)); return true; }
+  catch { alert('That could not be saved. The browser may be blocking storage for this page.'); return false; }
+}
+let entries = read('entries', {});
+const keyOf = slot => slot.date + ' ' + slot.part;
+const live = group => group.buttons.filter(b => !b.retired);
+
+function change(edit){                      // every tap comes through here and is saved at once
+  const slot = currentSlot();
+  if (!slot.part || keyOf(slot) !== shownSlot){ show(); return; }   // the clock moved on: redraw instead
+  entries = read('entries', {});            // in case another tab saved something
+  const t = now(), key = keyOf(slot);
+  const e = entries[key] ||= { date:slot.date, part:slot.part, saved:dayText(t) + 'T' + two(t.getHours()) + ':' + two(t.getMinutes()),
+                               offset:utcOffset(t), faces:{}, picked:{}, offered:{} };
+  edit(e);
+  if (!Object.keys(e.faces).length && !Object.keys(e.picked).length) delete entries[key];
+  write('entries', entries);
+  navigator.storage?.persist?.();           // ask the browser not to clear it when space is short
+  show();
+}
+function tapFace(id, score){
+  change(e => { if (e.faces[id] === score) delete e.faces[id]; else e.faces[id] = score; });
+}
+function tapButton(groupId, id){
+  const group = GROUPS.find(g => g.id === groupId), button = group.buttons.find(b => b.id === id);
+  change(e => {
+    let on = e.picked[groupId] || [];
+    if (on.includes(id)) on = on.filter(x => x !== id);
+    else if (button.none) on = [id];
+    else on = [...on.filter(x => x !== button.not && !group.buttons.find(b => b.id === x)?.none), id];
+    if (on.length){ e.picked[groupId] = on; e.offered[groupId] = live(group).map(b => b.id); }
+    else { delete e.picked[groupId]; delete e.offered[groupId]; }   // nothing chosen = not answered
+  });
+}
+
+/* ======================================================================
+   4. CSV - one row per entry. 1 = yes, 0 = no, blank = not answered
+   ====================================================================== */
+function columns(){
+  return ['date','part','saved','utc_offset', ...FACES.map(f => f.id), ...GROUPS.flatMap(g => g.buttons.map(b => g.id + '_' + b.id))];
+}
+function toCsv(){
+  const rows = Object.values(entries).sort((a, b) => keyOf(a) < keyOf(b) ? -1 : 1).map(e => [
+    e.date, e.part, e.saved, e.offset, ...FACES.map(f => e.faces[f.id] ?? ''),
+    ...GROUPS.flatMap(g => g.buttons.map(b => !e.offered[g.id]?.includes(b.id) ? '' : e.picked[g.id].includes(b.id) ? 1 : 0)),
+  ]);
+  return [columns(), ...rows].map(r => r.join(',')).join('\n') + '\n';
+}
+function fromCsv(text){
+  const [head, ...lines] = text.replace(/^\uFEFF/, '').trim().split(/\r?\n/).map(l => l.split(','));
+  if (!head.includes('date') || !head.includes('part') || !head.includes('physical')) throw new Error('not a logger file');
+  const found = {};
+  for (const line of lines){
+    const v = Object.fromEntries(head.map((h, i) => [h, line[i] ?? '']));
+    if (!/^\d{4}-\d\d-\d\d$/.test(v.date) || !['morning','night'].includes(v.part)) throw new Error('unexpected row');
+    const e = { date:v.date, part:v.part, saved:v.saved, offset:v.utc_offset, faces:{}, picked:{}, offered:{} };
+    for (const f of FACES) if (/^[1-5]$/.test(v[f.id])) e.faces[f.id] = +v[f.id];
+    for (const g of GROUPS){
+      const asked = g.buttons.filter(b => /^[01]$/.test(v[g.id + '_' + b.id] ?? ''));
+      if (asked.length){ e.offered[g.id] = asked.map(b => b.id); e.picked[g.id] = asked.filter(b => v[g.id + '_' + b.id] === '1').map(b => b.id); }
+    }
+    found[keyOf(e)] = e;
+  }
+  return found;
+}
+async function exportCsv(){
+  const file = new File([toCsv()], 'daily-log.csv', { type:'text/csv' });
+  try {
+    if (navigator.canShare?.({ files:[file] })) await navigator.share({ files:[file] });   // phone: share sheet, so Drive is one tap
+    else {
+      const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    }
+    write('exported', { day:dayText(now()), count:Object.keys(entries).length });
+  } catch (err) { if (err.name !== 'AbortError') alert('The export did not work: ' + err.message); }
+  show();
+}
+document.getElementById('restoreFile').onchange = async ev => {
+  const file = ev.target.files[0]; ev.target.value = '';
+  if (!file) return;
+  try {
+    const found = fromCsv(await file.text()), before = Object.keys(entries).length;
+    entries = { ...found, ...read('entries', {}) };          // what is already here wins
+    if (write('entries', entries)) alert(`Added ${Object.keys(entries).length - before} entries. Nothing already here was changed.`);
+  } catch (err) { alert('Nothing was changed. That file could not be read: ' + err.message); }
+  show();
+};
+
+/* ======================================================================
+   5. DRAWING
+   ====================================================================== */
+const FACE_COLOURS = ['#e8705f', '#f0a04b', '#f2cf4a', '#a5cf5a', '#4fbf7f'];
+function faceSvg(score){                     // the mouth bends from sad (-9) to happy (+9)
+  const bend = (score - 3) * 4.5, y = 32 - bend / 3;
+  return `<svg viewBox="0 0 48 48" aria-hidden="true"><circle cx="24" cy="24" r="22" fill="${FACE_COLOURS[score - 1]}"/>
+    <g fill="#22303c"><circle cx="16.5" cy="19" r="2.8"/><circle cx="31.5" cy="19" r="2.8"/></g>
+    <path d="M14 ${y} Q24 ${y + bend * 1.5} 34 ${y}" fill="none" stroke="#22303c" stroke-width="3" stroke-linecap="round"/></svg>`;
+}
+let page = 'today', openFolder = null, shownSlot = null;
+
+function drawFaces(e){
+  return FACES.map(f => { const score = e?.faces[f.id]; return `<section class="card"><h2 id="h-${f.id}">${f.label}</h2>
+    <div class="faces ${score ? 'chosen' : ''}" role="group" aria-labelledby="h-${f.id}">${SCALE.map((label, i) =>
+      `<button class="face" aria-label="${label}" aria-pressed="${score === i + 1}" onclick="tapFace('${f.id}',${i + 1})">${faceSvg(i + 1)}</button>`).join('')}</div>
+    <p class="answer soft">${score ? SCALE[score - 1] : ''}</p></section>`; }).join('');
+}
+function drawGroup(g, e){
+  const on = e?.picked[g.id] || [], drawn = new Set();
+  const chip = b => `<button class="chip ${b.none ? 'wide' : ''}" aria-pressed="${on.includes(b.id)}" onclick="tapButton('${g.id}','${b.id}')">${b.label}</button>`;
+  const html = live(g).map(b => {
+    if (!b.folder) return chip(b);
+    if (drawn.has(b.folder)) return '';
+    drawn.add(b.folder);
+    const inside = live(g).filter(x => x.folder === b.folder), lit = inside.some(x => on.includes(x.id)), open = openFolder === b.folder || lit;
+    return `<button class="chip wide ${lit ? 'lit' : ''}" aria-expanded="${open}" onclick="openFolder = openFolder ? null : '${b.folder}'; show()">${b.folder} ${open ? '\u25B4' : '\u25BE'}</button>` +
+           (open ? `<div class="more">${inside.map(chip).join('')}</div>` : '');
+  }).join('');
+  return `<section class="card"><h2>${g.title} <span class="soft">as many as you like</span></h2><div class="grid">${html}</div>${lastTimes(g, on, e)}</section>`;
+}
+function lastTimes(g, on, e){                // the bit that gives something back
+  const lines = on.filter(id => !g.buttons.find(b => b.id === id)?.none).map(id => {
+    const last = Object.values(entries).filter(x => x.date < e.date && x.picked[g.id]?.includes(id)).map(x => x.date).sort().pop();
+    return last && `${g.buttons.find(b => b.id === id).label}: last on ${niceDay(last, { weekday:'short', day:'numeric', month:'short' })}`;
+  }).filter(Boolean);
+  return lines.length ? `<p class="soft">${lines.join('<br>')}</p>` : '';
+}
+function drawToday(){
+  const slot = currentSlot(); shownSlot = keyOf(slot);
+  const e = entries[shownSlot], done = e && FACES.every(f => e.faces[f.id]);
+  if (!slot.part) return `<h1>Nothing to do</h1><p class="soft">${niceDay(slot.date)}</p><section class="card"><p>Tonight's questions open at ${NIGHT_FROM}:00.</p></section>`;
+  if (slot.part === 'morning') return `<h1>Right now</h1><p class="soft">${niceDay(slot.date)}, morning</p>${drawFaces(e)}
+    <p class="soft" role="status">${done ? 'Saved. That\u2019s it until tonight.' : 'Tap these before you look at your watch.'}</p>`;
+  const allDone = done && GROUPS.every(g => e.picked[g.id]);
+  return `<h1>Today</h1><p class="soft">${niceDay(slot.date)}, looking back over the day</p>${drawFaces(e)}${GROUPS.map(g => drawGroup(g, e)).join('')}
+    <p class="soft" role="status">${allDone ? 'All done. Good night.' : 'Each tap is saved straight away.'}</p>`;
+}
+function drawBack(){
+  const day = fromDayText(currentSlot().date), rows = [];
+  for (let i = 0; i < 28; i++){
+    const date = dayText(day), m = entries[date + ' morning'], n = entries[date + ' night'];
+    const faces = e => e ? FACES.map(f => e.faces[f.id] ? `<span role="img" aria-label="${f.label}: ${SCALE[e.faces[f.id] - 1]}">${faceSvg(e.faces[f.id])}</span>` : '\u00B7').join('') : '<span class="soft">\u00B7</span>';
+    const tags = n ? GROUPS.flatMap(g => g.buttons.filter(b => !b.none && n.picked[g.id]?.includes(b.id)).map(b => b.label)) : [];
+    if (m || n) rows.push(`<div class="day"><span class="soft">${niceDay(date, { weekday:'short', day:'numeric', month:'short' })}</span><span>${faces(m)}</span><span>${faces(n)}</span>${tags.length ? `<span class="tags soft">${tags.join(', ')}</span>` : ''}</div>`);
+    day.setDate(day.getDate() - 1);
+  }
+  return `<h1>Look back</h1><p class="soft">The last four weeks. Physical first, then mental.</p>
+    <section class="card">${rows.length ? `<div class="day soft" style="border:0"><span></span><span>Morning</span><span>Night</span></div>${rows.join('')}` : '<p>Nothing logged yet.</p>'}</section>`;
+}
+function drawData(){
+  const count = Object.keys(entries).length, last = read('exported', null);
+  return `<h1>Data</h1><section class="card"><h2>${count} ${count === 1 ? 'entry' : 'entries'} on this device</h2>
+    <p class="soft">${last ? `Last exported on ${niceDay(last.day)}, with ${last.count}.` : 'Not exported yet.'} Your answers are only in this browser, so the export is also your backup.</p>
+    <button class="do" onclick="exportCsv()" ${count ? '' : 'disabled style="opacity:.5"'}>Export daily-log.csv</button>
+    <button class="do quiet" onclick="document.getElementById('restoreFile').click()">Restore from a file</button></section>
+    <section class="card"><h2>How it works</h2><p>Mornings are open from ${MORNING_FROM}:00 to ${MORNING_TO}:00, nights from ${NIGHT_FROM}:00 to ${MORNING_FROM}:00. You can change an answer until then.</p>
+    <p>If you miss one, leave it. A blank is honest, and a guess isn't.</p><p class="soft">${APP_VERSION}${trial ? ' (trial: separate data)' : ''}</p></section>`;
+}
+function show(){
+  entries = read('entries', {});
+  document.getElementById('main').innerHTML = { today:drawToday, back:drawBack, data:drawData }[page]();
+  document.getElementById('nav').innerHTML = [['today','Today'],['back','Look back'],['data','Data']].map(([id, label]) =>
+    `<button ${page === id ? 'aria-current="page"' : ''} onclick="page='${id}'; show(); scrollTo(0,0)">${label}</button>`).join('');
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) show(); });   // reopened later: right day, right questions
+show();
+
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js', { updateViaCache:'none' });
+</script>
+</body>
+</html>
