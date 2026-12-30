@@ -1,7 +1,7 @@
 // Daily logger - service worker: lets the app open with no signal.
 // Page: newest from the network, saved copy if offline. Other files: saved copy first.
 // It never sees your answers; those are in the page's own storage.
-const CACHE_VERSION = 'v261228.001';   // keep in step with APP_VERSION in index.html
+const CACHE_VERSION = 'v261230.001';   // keep in step with APP_VERSION in index.html
 const CACHE_NAME = 'daily-logger-' + CACHE_VERSION;
 const FILES = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png'];
 const ROOT = new URL('.', self.location).href;

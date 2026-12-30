@@ -47,7 +47,7 @@
 
 <script>
 'use strict';
-const APP_VERSION = 'v261228.001';   // keep in step with CACHE_VERSION in sw.js
+const APP_VERSION = 'v261230.001';   // keep in step with CACHE_VERSION in sw.js
 
 /* ======================================================================
    1. SETTINGS - the part to edit
@@ -59,7 +59,7 @@ const APP_VERSION = 'v261228.001';   // keep in step with CACHE_VERSION in sw.js
                        old answers will be left out of the export).
    ====================================================================== */
 const MORNING_FROM = 4;    // before 4am still counts as last night
-const MORNING_TO   = 13;   // a morning not logged by 1pm stays blank
+const MORNING_TO   = 13;   // after 1pm, a missed morning counts as late
 const NIGHT_FROM   = 17;   // the night questions open at 5pm
 
 const SCALE = ['Completely bad', 'Bad', 'OK', 'Good', 'Completely good'];   // scores 1 to 5
@@ -110,6 +110,14 @@ function currentSlot(){
   const part = hour < MORNING_FROM || hour >= NIGHT_FROM ? 'night' : hour < MORNING_TO ? 'morning' : null;
   return { date: dayText(day), part };
 }
+// The slot before another one: a night follows its morning, a morning follows last night.
+function slotBefore(slot){
+  if (slot.part === 'night') return { date: slot.date, part: 'morning' };
+  const day = fromDayText(slot.date); day.setDate(day.getDate() - 1);
+  return { date: dayText(day), part: 'night' };
+}
+// The ONE slot that can still be filled in late. Between 1pm and 5pm that is this morning.
+const lateSlot = () => { const slot = currentSlot(); return slot.part ? slotBefore(slot) : { date: slot.date, part: 'morning' }; };
 function utcOffset(t){                      // e.g. "+09:00" in Japan
   const m = -t.getTimezoneOffset(), a = Math.abs(m);
   return (m < 0 ? '-' : '+') + two(Math.floor(a / 60)) + ':' + two(a % 60);
@@ -118,9 +126,10 @@ function utcOffset(t){                      // e.g. "+09:00" in Japan
 /* ======================================================================
    3. STORAGE - everything stays in this browser, on this device
    One entry per day and part:
-   { date, part, saved, offset, faces:{physical:3}, picked:{feel:['tired']}, offered:{feel:[...]} }
+   { date, part, saved, offset, late, faces:{physical:3}, picked:{feel:['tired']}, offered:{feel:[...]} }
    "offered" remembers which buttons existed, so a button added later is
    blank (not asked) in older rows rather than 0 (no).
+   "late" is true if any of it was filled in afterwards, one slot behind.
    ====================================================================== */
 const KEY = (trial ? 'dailylogger.trial.' : 'dailylogger.');
 const read = (name, fallback) => { try { return JSON.parse(localStorage.getItem(KEY + name)) ?? fallback; } catch { return fallback; } };
@@ -133,13 +142,14 @@ const keyOf = slot => slot.date + ' ' + slot.part;
 const live = group => group.buttons.filter(b => !b.retired);
 
 function change(edit){                      // every tap comes through here and is saved at once
-  const slot = currentSlot();
-  if (!slot.part || keyOf(slot) !== shownSlot){ show(); return; }   // the clock moved on: redraw instead
+  const slot = fillingLate ? lateSlot() : currentSlot();
+  if (!slot.part || keyOf(slot) !== shownSlot){ fillingLate = false; show(); return; }   // the clock moved on: redraw instead
   entries = read('entries', {});            // in case another tab saved something
   const t = now(), key = keyOf(slot);
   const e = entries[key] ||= { date:slot.date, part:slot.part, saved:dayText(t) + 'T' + two(t.getHours()) + ':' + two(t.getMinutes()),
                                offset:utcOffset(t), faces:{}, picked:{}, offered:{} };
   edit(e);
+  if (fillingLate) e.late = true;
   if (!Object.keys(e.faces).length && !Object.keys(e.picked).length) delete entries[key];
   write('entries', entries);
   navigator.storage?.persist?.();           // ask the browser not to clear it when space is short
@@ -161,14 +171,28 @@ function tapButton(groupId, id){
 }
 
 /* ======================================================================
-   4. CSV - one row per entry. 1 = yes, 0 = no, blank = not answered
+   4. CSV - one row per slot. 1 = yes, 0 = no, blank = not answered
+   status: on_time, late (filled in one slot behind) or missed.
+   Missed rows are worked out here, not stored: any empty slot since your
+   first entry that can no longer be filled in.
    ====================================================================== */
+function allSlots(){                         // every slot from the first entry up to now, oldest first
+  const first = Object.keys(entries).sort()[0];        // "morning" sorts before "night"
+  if (!first) return [];
+  const slots = [], c = currentSlot();
+  let slot = c.part ? c : lateSlot();
+  while (keyOf(slot) >= first){ slots.unshift(slot); slot = slotBefore(slot); }
+  return slots;
+}
+const canStillFill = slot => [currentSlot(), lateSlot()].some(s => keyOf(s) === keyOf(slot));
 function columns(){
-  return ['date','part','saved','utc_offset', ...FACES.map(f => f.id), ...GROUPS.flatMap(g => g.buttons.map(b => g.id + '_' + b.id))];
+  return ['date','part','status','saved','utc_offset', ...FACES.map(f => f.id), ...GROUPS.flatMap(g => g.buttons.map(b => g.id + '_' + b.id))];
 }
 function toCsv(){
-  const rows = Object.values(entries).sort((a, b) => keyOf(a) < keyOf(b) ? -1 : 1).map(e => [
-    e.date, e.part, e.saved, e.offset, ...FACES.map(f => e.faces[f.id] ?? ''),
+  const missed = allSlots().filter(s => !entries[keyOf(s)] && !canStillFill(s))
+    .map(s => ({ ...s, missed:true, saved:'', offset:'', faces:{}, picked:{}, offered:{} }));
+  const rows = [...Object.values(entries), ...missed].sort((a, b) => keyOf(a) < keyOf(b) ? -1 : 1).map(e => [
+    e.date, e.part, e.missed ? 'missed' : e.late ? 'late' : 'on_time', e.saved, e.offset, ...FACES.map(f => e.faces[f.id] ?? ''),
     ...GROUPS.flatMap(g => g.buttons.map(b => !e.offered[g.id]?.includes(b.id) ? '' : e.picked[g.id].includes(b.id) ? 1 : 0)),
   ]);
   return [columns(), ...rows].map(r => r.join(',')).join('\n') + '\n';
@@ -180,7 +204,9 @@ function fromCsv(text){
   for (const line of lines){
     const v = Object.fromEntries(head.map((h, i) => [h, line[i] ?? '']));
     if (!/^\d{4}-\d\d-\d\d$/.test(v.date) || !['morning','night'].includes(v.part)) throw new Error('unexpected row');
+    if (v.status === 'missed') continue;     // nothing was recorded, so there is nothing to restore
     const e = { date:v.date, part:v.part, saved:v.saved, offset:v.utc_offset, faces:{}, picked:{}, offered:{} };
+    if (v.status === 'late') e.late = true;
     for (const f of FACES) if (/^[1-5]$/.test(v[f.id])) e.faces[f.id] = +v[f.id];
     for (const g of GROUPS){
       const asked = g.buttons.filter(b => /^[01]$/.test(v[g.id + '_' + b.id] ?? ''));
@@ -223,7 +249,7 @@ function faceSvg(score){                     // the mouth bends from sad (-9) to
     <g fill="#22303c"><circle cx="16.5" cy="19" r="2.8"/><circle cx="31.5" cy="19" r="2.8"/></g>
     <path d="M14 ${y} Q24 ${y + bend * 1.5} 34 ${y}" fill="none" stroke="#22303c" stroke-width="3" stroke-linecap="round"/></svg>`;
 }
-let page = 'today', openFolder = null, shownSlot = null;
+let page = 'today', openFolder = null, shownSlot = null, fillingLate = false;
 
 function drawFaces(e){
   return FACES.map(f => { const score = e?.faces[f.id]; return `<section class="card"><h2 id="h-${f.id}">${f.label}</h2>
@@ -251,25 +277,45 @@ function lastTimes(g, on, e){                // the bit that gives something bac
   }).filter(Boolean);
   return lines.length ? `<p class="soft">${lines.join('<br>')}</p>` : '';
 }
+const isComplete = (slot, e) => !!e && FACES.every(f => e.faces[f.id]) && (slot.part === 'morning' || GROUPS.every(g => e.picked[g.id]));
+const drawSlot = (slot, e) => drawFaces(e) + (slot.part === 'night' ? GROUPS.map(g => drawGroup(g, e)).join('') : '');
+function setLate(on){ fillingLate = on; openFolder = null; page = 'today'; show(); scrollTo(0, 0); }
+
+function drawLateOffer(){                    // only appears if the slot before this one has gaps
+  const slot = lateSlot(), e = entries[keyOf(slot)], first = Object.keys(entries).sort()[0];
+  if (!first || keyOf(slot) < first || isComplete(slot, e)) return '';
+  const name = slot.part === 'night' ? 'Last night' : 'This morning';
+  return `<section class="card"><p><strong>${name} ${e ? 'is only partly recorded' : 'wasn\u2019t recorded'}.</strong></p>
+    <button class="do quiet" onclick="setLate(true)">Fill it in</button></section>`;
+}
+function drawLate(){
+  const slot = lateSlot(), e = entries[keyOf(slot)], night = slot.part === 'night'; shownSlot = keyOf(slot);
+  return `<h1>${night ? 'Last night' : 'This morning'}</h1><p class="soft">${niceDay(slot.date)}, ${night ? 'looking back over that day' : 'how you felt first thing'}</p>
+    ${drawSlot(slot, e)}<p class="soft" role="status">${isComplete(slot, e) ? 'Saved, and marked as filled in late.' : 'Only what you really remember. Leave the rest blank.'}</p>
+    <button class="do" onclick="setLate(false)">Back to now</button>`;
+}
 function drawToday(){
+  if (fillingLate) return drawLate();
   const slot = currentSlot(); shownSlot = keyOf(slot);
-  const e = entries[shownSlot], done = e && FACES.every(f => e.faces[f.id]);
-  if (!slot.part) return `<h1>Nothing to do</h1><p class="soft">${niceDay(slot.date)}</p><section class="card"><p>Tonight's questions open at ${NIGHT_FROM}:00.</p></section>`;
-  if (slot.part === 'morning') return `<h1>Right now</h1><p class="soft">${niceDay(slot.date)}, morning</p>${drawFaces(e)}
-    <p class="soft" role="status">${done ? 'Saved. That\u2019s it until tonight.' : 'Tap these before you look at your watch.'}</p>`;
-  const allDone = done && GROUPS.every(g => e.picked[g.id]);
-  return `<h1>Today</h1><p class="soft">${niceDay(slot.date)}, looking back over the day</p>${drawFaces(e)}${GROUPS.map(g => drawGroup(g, e)).join('')}
-    <p class="soft" role="status">${allDone ? 'All done. Good night.' : 'Each tap is saved straight away.'}</p>`;
+  const e = entries[shownSlot], done = isComplete(slot, e);
+  if (!slot.part) return `<h1>Nothing to do</h1><p class="soft">${niceDay(slot.date)}</p>${drawLateOffer()}<section class="card"><p>Tonight's questions open at ${NIGHT_FROM}:00.</p></section>`;
+  const morning = slot.part === 'morning';
+  return `<h1>${morning ? 'Right now' : 'Today'}</h1><p class="soft">${niceDay(slot.date)}, ${morning ? 'morning' : 'looking back over the day'}</p>
+    ${drawSlot(slot, e)}<p class="soft" role="status">${morning ? (done ? 'Saved. That\u2019s it until tonight.' : 'Tap these before you look at your watch.')
+      : (done ? 'All done. Good night.' : 'Each tap is saved straight away.')}</p>${drawLateOffer()}`;
 }
 function drawBack(){
-  const day = fromDayText(currentSlot().date), rows = [];
-  for (let i = 0; i < 28; i++){
-    const date = dayText(day), m = entries[date + ' morning'], n = entries[date + ' night'];
-    const faces = e => e ? FACES.map(f => e.faces[f.id] ? `<span role="img" aria-label="${f.label}: ${SCALE[e.faces[f.id] - 1]}">${faceSvg(e.faces[f.id])}</span>` : '\u00B7').join('') : '<span class="soft">\u00B7</span>';
-    const tags = n ? GROUPS.flatMap(g => g.buttons.filter(b => !b.none && n.picked[g.id]?.includes(b.id)).map(b => b.label)) : [];
-    if (m || n) rows.push(`<div class="day"><span class="soft">${niceDay(date, { weekday:'short', day:'numeric', month:'short' })}</span><span>${faces(m)}</span><span>${faces(n)}</span>${tags.length ? `<span class="tags soft">${tags.join(', ')}</span>` : ''}</div>`);
-    day.setDate(day.getDate() - 1);
-  }
+  const slots = allSlots(), dates = [...new Set(slots.map(s => s.date))].reverse().slice(0, 28), known = new Set(slots.map(keyOf));
+  const cell = (date, part) => {
+    const slot = { date, part }, e = entries[keyOf(slot)];
+    if (!known.has(keyOf(slot))) return '<span></span>';             // before the first entry, or still to come
+    if (!e) return `<span class="soft">${canStillFill(slot) ? 'not yet' : 'missed'}</span>`;
+    return `<span>${FACES.map(f => e.faces[f.id] ? `<span role="img" aria-label="${f.label}: ${SCALE[e.faces[f.id] - 1]}">${faceSvg(e.faces[f.id])}</span>` : '<span class="soft">\u2013</span> ').join('')}${e.late ? '<span class="soft">late</span>' : ''}</span>`;
+  };
+  const rows = dates.map(date => {
+    const n = entries[date + ' night'], tags = n ? GROUPS.flatMap(g => g.buttons.filter(b => !b.none && n.picked[g.id]?.includes(b.id)).map(b => b.label)) : [];
+    return `<div class="day"><span class="soft">${niceDay(date, { weekday:'short', day:'numeric', month:'short' })}</span>${cell(date, 'morning')}${cell(date, 'night')}${tags.length ? `<span class="tags soft">${tags.join(', ')}</span>` : ''}</div>`;
+  });
   return `<h1>Look back</h1><p class="soft">The last four weeks. Physical first, then mental.</p>
     <section class="card">${rows.length ? `<div class="day soft" style="border:0"><span></span><span>Morning</span><span>Night</span></div>${rows.join('')}` : '<p>Nothing logged yet.</p>'}</section>`;
 }
@@ -280,15 +326,16 @@ function drawData(){
     <button class="do" onclick="exportCsv()" ${count ? '' : 'disabled style="opacity:.5"'}>Export daily-log.csv</button>
     <button class="do quiet" onclick="document.getElementById('restoreFile').click()">Restore from a file</button></section>
     <section class="card"><h2>How it works</h2><p>Mornings are open from ${MORNING_FROM}:00 to ${MORNING_TO}:00, nights from ${NIGHT_FROM}:00 to ${MORNING_FROM}:00. You can change an answer until then.</p>
-    <p>If you miss one, leave it. A blank is honest, and a guess isn't.</p><p class="soft">${APP_VERSION}${trial ? ' (trial: separate data)' : ''}</p></section>`;
+    <p>Missed one? You can fill in the one before, and only that one. It's marked as late.</p>
+    <p>Anything older stays missed. A blank is honest, and a guess isn't.</p><p class="soft">${APP_VERSION}${trial ? ' (trial: separate data)' : ''}</p></section>`;
 }
 function show(){
   entries = read('entries', {});
   document.getElementById('main').innerHTML = { today:drawToday, back:drawBack, data:drawData }[page]();
   document.getElementById('nav').innerHTML = [['today','Today'],['back','Look back'],['data','Data']].map(([id, label]) =>
-    `<button ${page === id ? 'aria-current="page"' : ''} onclick="page='${id}'; show(); scrollTo(0,0)">${label}</button>`).join('');
+    `<button ${page === id ? 'aria-current="page"' : ''} onclick="page='${id}'; fillingLate=false; show(); scrollTo(0,0)">${label}</button>`).join('');
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden) show(); });   // reopened later: right day, right questions
+document.addEventListener('visibilitychange', () => { if (!document.hidden){ if (fillingLate && keyOf(lateSlot()) !== shownSlot) fillingLate = false; show(); } });   // reopened later: right day, right questions
 show();
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js', { updateViaCache:'none' });
